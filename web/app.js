@@ -177,7 +177,9 @@ createApp({
       if (!f) return null;
       const spent = Number(b.spent), budget = Number(b.budget);
       if (!budget || spent >= budget) return null;  // уже превышен — прогноз не нужен
-      const projection = (spent / f.days_elapsed) * f.days_in_month;
+      // разовые траты (⚡) не экстраполируем — как в общем прогнозе месяца
+      const oneoff = Number(b.spent_oneoff || 0);
+      const projection = ((spent - oneoff) / f.days_elapsed) * f.days_in_month + oneoff;
       const projPct = Math.round((projection / budget) * 100);
       return projPct > 100 ? projPct : null;
     },

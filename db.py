@@ -1,10 +1,16 @@
 import asyncpg
 import logging
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
+import pytz
+
+import smartlimits
+
 logger = logging.getLogger(__name__)
+
+MOSCOW = pytz.timezone("Europe/Moscow")
 
 _pool: asyncpg.Pool | None = None
 
@@ -319,12 +325,17 @@ def parse_own_phones(raw: str | None) -> set[str]:
     return {p for p in phones if len(p) >= 10}
 
 
-async def get_reminder_candidates() -> list[int]:
-    """telegram_id пользователей, которым можно слать вечернее напоминание."""
+async def get_reminder_candidates(admin_id: int = 0) -> list[int]:
+    """telegram_id пользователей, которым можно слать вечернее напоминание.
+
+    Админ из ADMIN_ID входит сюда, даже если в whitelist его нет: доступ у него
+    по переменной окружения, и is_allowed в базе обычно FALSE. Раньше из-за
+    этого главный пользователь бота мог не получать напоминаний вовсе."""
     async with _pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT telegram_id FROM users WHERE is_allowed = TRUE AND reminder_enabled = TRUE"
-        )
+        rows = await conn.fetch("""
+            SELECT telegram_id FROM users
+            WHERE reminder_enabled = TRUE AND (is_allowed = TRUE OR telegram_id = $1)
+        """, admin_id)
         return [r["telegram_id"] for r in rows]
 
 
@@ -494,6 +505,7 @@ async def get_transactions_between(telegram_id: int, start: datetime, end: datet
     async with _pool.acquire() as conn:
         rows = await conn.fetch("""
             SELECT t.id, t.type, t.amount, t.description, t.occurred_at, t.source,
+                   t.is_transfer,
                    c.name AS category_name, c.icon AS category_icon
             FROM transactions t
             LEFT JOIN categories c ON c.id = t.category_id
@@ -945,29 +957,46 @@ async def count_expenses_since(telegram_id: int, since: datetime) -> int:
 
 async def get_spend_rates(telegram_id: int) -> list[dict]:
     """Оценка месячных трат по категориям: темп за последние 90 дней (без разовых),
-    приведённый к месяцу. Окно короче 90 дней, если учёт ведётся недавно."""
+    приведённый к месяцу.
+
+    Окно короче 90 дней, если учёт ведётся недавно или прерывался: темп
+    считается только по последнему непрерывному отрезку записей
+    (smartlimits.rate_window_start). window_days — длина окна в днях:
+    по ней видно, насколько оценке можно верить."""
+    now = datetime.now(MOSCOW)
     async with _pool.acquire() as conn:
-        span = await conn.fetchval("""
-            SELECT EXTRACT(EPOCH FROM (NOW() - MIN(occurred_at))) / 86400.0
-            FROM transactions WHERE telegram_id = $1
-        """, telegram_id)
-        if span is None:
+        first_at = await conn.fetchval(
+            "SELECT MIN(occurred_at) FROM transactions WHERE telegram_id = $1", telegram_id
+        )
+        if first_at is None:
             return []
-        days = max(1.0, min(90.0, float(span)))
+        window_start = max(now.date() - timedelta(days=90), first_at.astimezone(MOSCOW).date())
+        record_days = [r["day"] for r in await conn.fetch("""
+            SELECT DISTINCT (occurred_at AT TIME ZONE 'Europe/Moscow')::date AS day
+            FROM transactions
+            WHERE telegram_id = $1 AND occurred_at >= $2
+            ORDER BY day
+        """, telegram_id, _moscow_midnight(window_start))]
+        start = _moscow_midnight(smartlimits.rate_window_start(record_days, window_start))
+        days = max(1.0, (now - start).total_seconds() / 86400.0)
         rows = await conn.fetch("""
             SELECT c.id AS category_id, c.name, c.icon, SUM(t.amount) AS total
             FROM transactions t
             JOIN categories c ON c.id = t.category_id
             WHERE t.telegram_id = $1 AND t.type = 'expense' AND NOT t.is_oneoff
               AND NOT t.is_transfer
-              AND t.occurred_at >= NOW() - INTERVAL '90 days'
+              AND t.occurred_at >= $2
             GROUP BY c.id, c.name, c.icon
             ORDER BY total DESC
-        """, telegram_id)
+        """, telegram_id, start)
         return [
-            {**dict(r), "monthly_est": float(r["total"]) * 30.44 / days}
+            {**dict(r), "monthly_est": float(r["total"]) * 30.44 / days, "window_days": days}
             for r in rows
         ]
+
+
+def _moscow_midnight(day: date) -> datetime:
+    return MOSCOW.localize(datetime(day.year, day.month, day.day))
 
 
 async def delete_budget(telegram_id: int, category_id: int) -> bool:

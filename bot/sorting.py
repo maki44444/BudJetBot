@@ -91,7 +91,8 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     uid = update.effective_user.id
     category = await db.get_category(int(category_id))
-    if not category:
+    # чужая категория (id из callback_data можно подделать) — как несуществующая
+    if not category or category["telegram_id"] not in (None, uid):
         await query.edit_message_text("Категория не найдена.")
         return
     await _apply(query, context, uid, group, category)
@@ -147,12 +148,13 @@ async def handle_new_category_request(update: Update, context: ContextTypes.DEFA
     if not group:
         await query.edit_message_text("Эта группа уже разобрана — смотри сообщение ниже.")
         return
-    context.user_data["pending_sort_category"] = True
+    common.set_pending(context.user_data, "pending_sort_category", True)
     kind = "дохода" if group["type"] == "income" else "расхода"
     await query.edit_message_text(
         f"«{group['description']}»\n\n"
         f"Пришли название новой категории {kind} — можно с эмодзи, например «🎁 Подарки».\n"
-        "Создам её и сразу применю ко всей группе."
+        "Создам её и сразу применю ко всей группе. Жду 10 минут — потом "
+        "сообщение снова будет обычной записью траты."
     )
 
 
@@ -170,7 +172,7 @@ async def handle_new_category_text(update: Update, context: ContextTypes.DEFAULT
 
     icon, name = categories._split_icon_name(update.message.text.strip())
     if not name:
-        context.user_data["pending_sort_category"] = True
+        common.set_pending(context.user_data, "pending_sort_category", True)
         await update.message.reply_text(
             "Не разобрал название. Пришли ещё раз, например «🎁 Подарки»."
         )

@@ -33,7 +33,7 @@ def _extract_date_prefix(text: str):
     match = _DATE_PREFIX_RE.match(text)
     if not match:
         return None
-    day = common.parse_date_arg(match.group(1))
+    day = common.parse_date_arg(match.group(1), past=True)
     if day is None:
         return None
     rest = match.group(2)
@@ -89,27 +89,57 @@ async def handle_quick_entry(update: Update, context: ContextTypes.DEFAULT_TYPE)
     # Автокатегоризация: сначала память прошлых выборов, потом ИИ (если настроен)
     if pending["description"] and ai.enabled():
         await update.message.chat.send_action(ChatAction.TYPING)
-    category = await autocategorize.guess(uid, pending["description"], type_, categories)
+    category, source = await autocategorize.guess_with_source(
+        uid, pending["description"], type_, categories
+    )
     if category:
-        tx_id = await _save_pending(uid, pending, category["id"])
+        # Догадку ИИ в память не пишем — там только решения человека, как и
+        # при импорте: иначе ошибка ИИ закреплялась бы и тянула похожие записи.
+        # Если человек поправит категорию кнопкой 🔁, это запомнится.
+        tx_id = await _save_pending(uid, pending, category["id"], remember=source != "ai")
         await update.message.reply_text(
             _saved_text(pending, category),
             reply_markup=await _saved_markup(uid, pending, tx_id, changeable=True),
         )
         return True
 
-    context.user_data["pending_tx"] = pending
-    kind = "доход" if is_income else "трата"
+    token = _stash_pending(context, pending)
+    # тип берём из type_: у пересланного пуша банка is_income не вычисляется,
+    # и здесь раньше падало с UnboundLocalError — бот молчал в ответ на пуш
+    kind = "доход" if type_ == "income" else "трата"
     date_note = f" за {occurred_date.strftime('%d.%m.%Y')}" if occurred_date else ""
+    text = f"{common.fmt_amount(amount)}₽ ({kind}){date_note} — выбери категорию:"
+    if pending["description"] and ai.enabled() and ai.last_error:
+        # без этой строки отказ ИИ не виден: просто «почему-то» снова кнопки
+        text += "\n⚠️ ИИ сейчас не отвечает, поэтому категорию не угадал."
+        if uid == access.ADMIN_ID:
+            text += f"\nПричина: {ai.last_error[:300]}"
     await update.message.reply_text(
-        f"{common.fmt_amount(amount)}₽ ({kind}){date_note} — выбери категорию:",
-        reply_markup=keyboards.category_keyboard(categories),
+        text, reply_markup=keyboards.category_keyboard(categories, token),
     )
     return True
 
 
-async def _save_pending(uid: int, pending: dict, category_id: int) -> int:
-    """Пишет транзакцию в БД и запоминает фразу→категорию для будущих угадываний."""
+_MAX_PENDING = 20  # сколько записей без категории помним одновременно
+
+
+def _stash_pending(context: ContextTypes.DEFAULT_TYPE, pending: dict) -> int:
+    """Кладёт запись в ожидание выбора категории и возвращает её номер.
+
+    Ждать может сразу несколько записей: набрал сумму, не выбрал категорию,
+    набрал следующую. Раньше ожидание было одно на всех, и кнопка под первым
+    сообщением сохраняла вторую сумму с категорией, выбранной для первой."""
+    store = context.user_data.setdefault("pending_txs", {})
+    token = context.user_data.get("pending_seq", 0) + 1
+    context.user_data["pending_seq"] = token
+    store[token] = pending
+    for old in sorted(store)[:-_MAX_PENDING]:
+        del store[old]
+    return token
+
+
+async def _save_pending(uid: int, pending: dict, category_id: int, remember: bool = True) -> int:
+    """Пишет транзакцию в БД; remember — запомнить фразу→категорию для будущих угадываний."""
     occurred_date = pending.get("occurred_date")
     if occurred_date:
         occurred_at = common.MOSCOW.localize(
@@ -120,7 +150,7 @@ async def _save_pending(uid: int, pending: dict, category_id: int) -> int:
     tx_id = await db.add_transaction(
         uid, category_id, pending["type"], pending["amount"], pending["description"], occurred_at,
     )
-    if pending["description"]:
+    if remember and pending["description"]:
         await db.remember_category(uid, pending["description"], category_id)
     return tx_id
 
@@ -145,20 +175,28 @@ async def _saved_markup(uid: int, pending: dict, tx_id: int, changeable: bool):
     return InlineKeyboardMarkup(rows) if rows else None
 
 
+def _own_category(category: dict | None, uid: int) -> bool:
+    """Категория общая или своя: id из callback_data подделывается,
+    и чужая категория не должна попадать в записи пользователя."""
+    return bool(category) and category["telegram_id"] in (None, uid)
+
+
 async def handle_category_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    pending = context.user_data.pop("pending_tx", None)
+    parts = query.data.split(":")  # cat:<номер записи>:<id категории>
+    pending = None
+    if len(parts) == 3:
+        pending = context.user_data.get("pending_txs", {}).pop(int(parts[1]), None)
     if not pending:
         await query.edit_message_text("Сессия истекла, начни заново — просто напиши сумму.")
         return
-    category_id = int(query.data.split(":", 1)[1])
-    category = await db.get_category(category_id)
-    if not category:
+    uid = update.effective_user.id
+    category = await db.get_category(int(parts[2]))
+    if not _own_category(category, uid):
         await query.edit_message_text("Категория не найдена.")
         return
-    uid = update.effective_user.id
-    tx_id = await _save_pending(uid, pending, category_id)
+    tx_id = await _save_pending(uid, pending, category["id"])
     await query.edit_message_text(
         _saved_text(pending, category),
         reply_markup=await _saved_markup(uid, pending, tx_id, changeable=False),
@@ -187,7 +225,7 @@ async def handle_change_choice(update: Update, context: ContextTypes.DEFAULT_TYP
     uid = update.effective_user.id
     tx = await db.get_transaction(uid, tx_id)
     category = await db.get_category(category_id)
-    if not tx or not category:
+    if not tx or not _own_category(category, uid):
         await query.edit_message_text("Запись или категория не найдена.")
         return
     await db.update_transaction_category(uid, tx_id, category_id)
@@ -220,7 +258,7 @@ async def handle_apply_same(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     tx = await db.get_transaction(uid, int(tx_id))
     category = await db.get_category(int(category_id))
-    if not tx or not category:
+    if not tx or not _own_category(category, uid):
         await query.edit_message_text("Запись или категория не найдена.")
         return
     count, total = await db.apply_category_to_description(
@@ -243,11 +281,18 @@ async def _reply_day(update: Update, uid: int, day, label: str):
     lines = [f"{label}:"]
     total_expense = Decimal(0)
     total_income = Decimal(0)
+    transfers = 0
     for t in txs:
         icon = t["category_icon"] or "💰"
         name = t["category_name"] or "Без категории"
         sign = "+" if t["type"] == "income" else "-"
         desc = f" ({t['description']})" if t["description"] else ""
+        if t["is_transfer"]:
+            # перевод между своими счетами: виден, но в итоги дня не идёт —
+            # как и везде (месяц, лимиты, сайт); раньше он раздувал «Расходы»
+            transfers += 1
+            lines.append(f"  {sign}{common.fmt_amount(t['amount'])}₽ 🔁 перевод себе{desc}")
+            continue
         lines.append(f"  {sign}{common.fmt_amount(t['amount'])}₽ {icon} {name}{desc}")
         if t["type"] == "income":
             total_income += t["amount"]
@@ -256,6 +301,8 @@ async def _reply_day(update: Update, uid: int, day, label: str):
     lines.append(f"\nРасходы: {common.fmt_amount(total_expense)}₽")
     if total_income:
         lines.append(f"Доходы: {common.fmt_amount(total_income)}₽")
+    if transfers:
+        lines.append("🔁 Переводы между своими счетами в итоги не входят.")
     lines.append("\nНажми на запись, чтобы удалить её:")
     await update.message.reply_text(
         "\n".join(lines),
@@ -276,7 +323,7 @@ async def cmd_day(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Использование: /day 05.07 или /day 05.07.2026")
         return
-    day = common.parse_date_arg(context.args[0])
+    day = common.parse_date_arg(context.args[0], past=True)
     if day is None:
         await update.message.reply_text("Не понял дату. Формат: DD.MM или DD.MM.YYYY")
         return

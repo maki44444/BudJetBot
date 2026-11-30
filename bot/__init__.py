@@ -111,9 +111,9 @@ async def route_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Подробная аналитика: графики, история, лимиты и настройки:",
             reply_markup=keyboards.site_keyboard(),
         )
-    elif context.user_data.get("pending_sort_category"):
+    elif common.get_pending(context.user_data, "pending_sort_category"):
         await sorting.handle_new_category_text(update, context)
-    elif context.user_data.get("pending_goal"):
+    elif common.get_pending(context.user_data, "pending_goal") is not None:
         await goals.handle_goal_amount_text(update, context)
     else:
         handled = await transactions.handle_quick_entry(update, context)
@@ -124,9 +124,40 @@ async def route_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Любое исключение в хендлере раньше уходило только в лог библиотеки,
+    а человек не получал ответа вовсе — бот выглядел «зависшим».
+    Теперь ошибка пишется в наш лог, а пользователь узнаёт, что что-то сломалось."""
+    logger.error("Ошибка при обработке апдейта", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_chat:
+        try:
+            await update.effective_chat.send_message(
+                "⚠️ Что-то пошло не так — ошибка записана в лог. Попробуй ещё раз."
+            )
+        except Exception:
+            logger.exception("Не удалось сообщить пользователю об ошибке")
+
+
+async def report_ai_status(app: Application) -> None:
+    """При старте сверяем AI_MODEL со списком моделей провайдера и пишем
+    админу, если модели нет: бесплатные модели пропадают, а сбой ИИ был
+    тихим — без этой проверки его можно было не замечать месяцами."""
+    problem = await ai.check_models()
+    if problem and access.ADMIN_ID:
+        try:
+            await app.bot.send_message(access.ADMIN_ID, "⚠️ " + problem)
+        except Exception:
+            logger.exception("Не удалось отправить админу предупреждение про ИИ")
+
+
 def build_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
     private = filters.ChatType.PRIVATE
+
+    app.add_error_handler(on_error)
+    # кнопки проверяются до всех хендлеров (группа -1): после /revoke старые
+    # инлайн-кнопки больше не работают
+    app.add_handler(CallbackQueryHandler(access.guard_callbacks), group=-1)
 
     app.add_handler(CommandHandler("start", cmd_start, filters=private))
     app.add_handler(CommandHandler("today", transactions.cmd_today, filters=private))

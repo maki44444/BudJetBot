@@ -104,6 +104,8 @@ async def cmd_goal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         amount = Decimal(amount_str.replace(",", "."))
     except InvalidOperation:
+        amount = None
+    if amount is None or not amount.is_finite():  # «nan»/«inf» Decimal тоже принимает
         await update.message.reply_text("Сумма должна быть числом. Пример: /goal Отпуск 100000")
         return
     if amount < 0:
@@ -173,7 +175,7 @@ async def handle_goal_add_request(update: Update, context: ContextTypes.DEFAULT_
     if not goal:
         await query.message.reply_text("Цель не найдена — возможно, удалена.")
         return
-    context.user_data["pending_goal"] = goal_id
+    common.set_pending(context.user_data, "pending_goal", goal_id)
     await query.message.reply_text(
         f"Пополнить {goal['icon']} {goal['name']}: выбери сумму или напиши свою "
         f"(отрицательная — снять, например -2000).",
@@ -199,11 +201,13 @@ async def handle_goal_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def handle_goal_amount_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Свободный текст, пока ждём сумму пополнения (см. route_text)."""
-    goal_id = context.user_data.get("pending_goal")
+    goal_id = common.get_pending(context.user_data, "pending_goal")
     text = (update.message.text or "").strip().replace(",", ".")
     try:
         amount = Decimal(text)
     except InvalidOperation:
+        amount = None
+    if amount is None or not amount.is_finite():
         await update.message.reply_text(
             "Не понял сумму. Напиши число, например 5000 или -2000 (снять), "
             "или нажми «Отмена» в сообщении выше."

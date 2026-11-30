@@ -26,9 +26,12 @@ def site_keyboard() -> InlineKeyboardMarkup | None:
     ]])
 
 
-def category_keyboard(categories: list[dict], columns: int = 2) -> InlineKeyboardMarkup:
+def category_keyboard(categories: list[dict], token: int, columns: int = 2) -> InlineKeyboardMarkup:
+    """Выбор категории для новой записи. token — номер этой записи в ожидании:
+    без него кнопка под старым сообщением сохраняла бы последнюю набранную
+    сумму, а не ту, под которой нажата."""
     buttons = [
-        InlineKeyboardButton(f"{c['icon']} {c['name']}", callback_data=f"cat:{c['id']}")
+        InlineKeyboardButton(f"{c['icon']} {c['name']}", callback_data=f"cat:{token}:{c['id']}")
         for c in categories
     ]
     rows = [buttons[i:i + columns] for i in range(0, len(buttons), columns)]

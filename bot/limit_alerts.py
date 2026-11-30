@@ -41,7 +41,11 @@ async def check_limits(context: ContextTypes.DEFAULT_TYPE):
                         f"{common.fmt_amount(spent)} из {common.fmt_amount(budget)} ₽"
                     )
                 elif days_elapsed >= MIN_DAYS_FOR_FORECAST:
-                    projection = spent / days_elapsed * days_in_month
+                    # разовые траты (⚡) не экстраполируем, как и в прогнозе на
+                    # дашборде: иначе один крупный билет 5-го числа «грозил»
+                    # превышением в шесть раз больше себя
+                    oneoff = float(r["spent_oneoff"])
+                    projection = (spent - oneoff) / days_elapsed * days_in_month + oneoff
                     if projection <= budget:
                         continue
                     kind = "forecast"

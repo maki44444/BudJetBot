@@ -21,7 +21,9 @@ BOT_USERNAME = os.environ.get("BOT_USERNAME", "")
 
 WEB_DIR = Path(__file__).parent / "web"
 
-app = FastAPI()
+# Автодокументация (/docs, /redoc, /openapi.json) была открыта всем без входа
+# и показывала устройство API. Сайту она не нужна.
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 
 # ── Аутентификация ────────────────────────────────────────────────────────────
@@ -299,6 +301,10 @@ async def api_set_limit(body: LimitBody, uid: int = Depends(get_current_user)):
 async def api_suggest_limits(uid: int = Depends(get_current_user)):
     rates = await db.get_spend_rates(uid)
     tracking_days = await db.get_tracking_days(uid)
+    if rates:
+        # после перерыва темп считается только по свежему отрезку учёта —
+        # предупреждение «оценки приблизительные» должно это учитывать
+        tracking_days = min(tracking_days, rates[0]["window_days"])
     suggestions = smartlimits.suggest_limits(rates)
     current = {b["category_id"]: b for b in await db.get_budgets(uid)}
     items = []

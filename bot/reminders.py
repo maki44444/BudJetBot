@@ -5,7 +5,7 @@ from telegram import InlineKeyboardMarkup, InlineKeyboardButton, Update
 from telegram.ext import ContextTypes
 
 import db
-from . import common
+from . import access, common
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +18,7 @@ _REMINDER_KEYBOARD = InlineKeyboardMarkup([[
 async def evening_reminder(context: ContextTypes.DEFAULT_TYPE):
     start, end = common.today_range()
     today = datetime.now(common.MOSCOW).date()
-    for uid in await db.get_reminder_candidates():
+    for uid in await db.get_reminder_candidates(access.ADMIN_ID):
         try:
             if await db.has_transactions_between(uid, start, end):
                 continue

@@ -18,6 +18,7 @@ import logging
 from telegram import Update
 from telegram.ext import ContextTypes
 
+import ai
 import db
 import parsers
 from parsers.dedup import compute_import_hash
@@ -79,6 +80,38 @@ async def handle_bank_choice(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await _process_batch(query.message, context, uid, bank_code, parser.display_name, parsed, pending["filename"])
 
 
+async def _categorize(uid: int, row, cats: list[dict], guess_cache: dict) -> tuple[dict | None, bool]:
+    """Категория для новой строки выписки и признак «отправить в разбор (/sort)».
+
+    Общая для пакетного импорта и для «➕ Это новая запись» в уточнениях:
+    раньше второй путь не ставил признак разбора, и такие записи навсегда
+    оседали в «Другом», не попадая в /sort."""
+    # Переводы между своими счетами не участвуют ни в одной сводке,
+    # поэтому категорию для них не угадываем: на реальных выписках это
+    # 261 запрос к ИИ из 682 — впустую и прямиком в лимиты бесплатного API
+    # Кэш на время разбора файла: догадки ИИ больше не оседают в памяти
+    # категорий, а одно и то же описание в выписке встречается десятки
+    # раз — без кэша это лишние запросы и упор в лимиты бесплатного API
+    guessed, source = None, ""
+    if not row.is_transfer:
+        key = ((row.raw_description or "").strip().lower(), row.type)
+        if key in guess_cache:
+            guessed, source = guess_cache[key]
+        else:
+            guessed, source = await autocategorize.guess_with_source(
+                uid, row.raw_description, row.type, cats
+            )
+            guess_cache[key] = (guessed, source)
+    # «Другое» от ИИ — не ответ, а та же неизвестность: такая запись
+    # обязана попасть в разбор, иначе тихо осядет в общей куче.
+    # То же «Другое» из памяти — осознанный выбор, его не трогаем
+    if guessed and source == "ai" and guessed["name"] == _FALLBACK_CATEGORY[row.type]:
+        guessed = None
+    category = guessed or await db.find_category_by_name(uid, _FALLBACK_CATEGORY[row.type])
+    # категорию не угадали — запись пойдёт в разбор группами (/sort)
+    return category, not guessed and not row.is_transfer
+
+
 async def _process_batch(message, context, uid, bank_code, bank_label, parsed, filename):
     batch_id = await db.create_import_batch(uid, bank_code, filename)
     categories_cache: dict[str, list[dict]] = {}
@@ -110,35 +143,13 @@ async def _process_batch(message, context, uid, bank_code, bank_label, parsed, f
         else:
             if row.type not in categories_cache:
                 categories_cache[row.type] = await db.get_categories(uid, row.type)
-            cats = categories_cache[row.type]
-            # Переводы между своими счетами не участвуют ни в одной сводке,
-            # поэтому категорию для них не угадываем: на реальных выписках это
-            # 261 запрос к ИИ из 682 — впустую и прямиком в лимиты бесплатного API
-            # Кэш на время разбора файла: догадки ИИ больше не оседают в памяти
-            # категорий, а одно и то же описание в выписке встречается десятки
-            # раз — без кэша это лишние запросы и упор в лимиты бесплатного API
-            guessed, source = None, ""
-            if not row.is_transfer:
-                key = ((row.raw_description or "").strip().lower(), row.type)
-                if key in guess_cache:
-                    guessed, source = guess_cache[key]
-                else:
-                    guessed, source = await autocategorize.guess_with_source(
-                        uid, row.raw_description, row.type, cats
-                    )
-                    guess_cache[key] = (guessed, source)
-            # «Другое» от ИИ — не ответ, а та же неизвестность: такая запись
-            # обязана попасть в разбор, иначе тихо осядет в общей куче.
-            # То же «Другое» из памяти — осознанный выбор, его не трогаем
-            if guessed and source == "ai" and guessed["name"] == _FALLBACK_CATEGORY[row.type]:
-                guessed = None
-            category = guessed or await db.find_category_by_name(uid, _FALLBACK_CATEGORY[row.type])
+            category, needs_category = await _categorize(
+                uid, row, categories_cache[row.type], guess_cache
+            )
             tx_id = await db.add_imported_transaction(
                 uid, category["id"] if category else None, row.type, row.amount,
                 row.raw_description, row.occurred_at, bank_code, row.raw_description,
-                batch_id, import_hash, row.is_transfer,
-                # категорию не угадали — запись пойдёт в разбор группами (/sort)
-                needs_category=not guessed and not row.is_transfer,
+                batch_id, import_hash, row.is_transfer, needs_category=needs_category,
             )
             if tx_id:
                 imported += 1
@@ -170,6 +181,11 @@ async def _process_batch(message, context, uid, bank_code, bank_label, parsed, f
     groups = await db.count_category_groups(uid)
     if groups:
         lines.append(f"\n🗂 Без категории: {groups} групп — разобрать: /sort")
+    if ai.enabled() and ai.last_error:
+        # иначе непонятно, почему «Без категории» вдруг сотни записей
+        lines.append("⚠️ ИИ не ответил — категории угаданы только по памяти.")
+        if uid == access.ADMIN_ID:
+            lines.append(f"Причина: {ai.last_error[:300]}")
     await message.reply_text("\n".join(lines), reply_markup=keyboards.main_keyboard())
 
     if review_queue:
@@ -229,12 +245,11 @@ async def handle_review_choice(update: Update, context: ContextTypes.DEFAULT_TYP
         await query.edit_message_text("Сверено с существующей записью.")
     elif action == "impnew":
         categories = await db.get_categories(uid, row.type)
-        guessed = await autocategorize.guess(uid, row.raw_description, row.type, categories)
-        category = guessed or await db.find_category_by_name(uid, _FALLBACK_CATEGORY[row.type])
+        category, needs_category = await _categorize(uid, row, categories, {})
         new_id = await db.add_imported_transaction(
             uid, category["id"] if category else None, row.type, row.amount,
             row.raw_description, row.occurred_at, item["bank"], row.raw_description,
-            item["batch_id"], item["hash"], row.is_transfer,
+            item["batch_id"], item["hash"], row.is_transfer, needs_category=needs_category,
         )
         await query.edit_message_text(
             "Добавлено как новая запись." if new_id

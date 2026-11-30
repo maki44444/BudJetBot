@@ -102,7 +102,12 @@ async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.chat.send_action(ChatAction.TYPING)
     text = await ai.monthly_review(label, data)
     if not text:
-        await update.message.reply_text("Не получилось связаться с ИИ — попробуй ещё раз чуть позже.")
+        # причину показываем: «попробуй позже» не поможет, если модель удалена
+        await update.message.reply_text(
+            f"Не получилось получить разбор от ИИ.\nПричина: {(ai.last_error or 'неизвестна')[:300]}\n\n"
+            "Если пишет, что модели нет (404, «No endpoints found»), поменяй AI_MODEL "
+            "в Railway — например, на openrouter/free."
+        )
         return
     await update.message.reply_text(
         f"🧠 Разбор за {label}:\n\n{text}",
@@ -129,6 +134,12 @@ async def monthly_review_job(context: ContextTypes.DEFAULT_TYPE):
                 continue
             text = await ai.monthly_review(label, data)
             if not text:
+                # раньше разбор просто не приходил, и никто не знал почему
+                await context.bot.send_message(
+                    uid,
+                    f"🧠 Разбор за {label} не получился: ИИ не ответил. "
+                    "Попробуй позже командой /review прошлый.",
+                )
                 continue
             await context.bot.send_message(uid, f"🧠 Разбор за {label}:\n\n{text}")
         except Exception:

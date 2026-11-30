@@ -18,6 +18,8 @@ async def cmd_limit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         amount = Decimal(amount_str.replace(",", "."))
     except InvalidOperation:
+        amount = None
+    if amount is None or not amount.is_finite():  # «nan»/«inf» Decimal тоже принимает
         await update.message.reply_text("Сумма должна быть числом. Пример: /limit Продукты 20000")
         return
     if amount < 0:
