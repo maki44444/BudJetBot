@@ -29,3 +29,31 @@ async def guess(uid: int, description: str | None, type_: str, categories: list[
     """Возвращает угаданную категорию или None, если ни память, ни ИИ не дали ответа."""
     category, _ = await guess_with_source(uid, description, type_, categories)
     return category
+
+
+async def guess_many(
+    uid: int, descriptions: list[str], type_: str, categories: list[dict],
+    force: bool = False,
+) -> tuple[dict[str, tuple[dict | None, str]], bool]:
+    """То же, что guess_with_source, но для многих описаний сразу.
+
+    Память спрашивается по каждому описанию, а всё, что она не знает,
+    уходит в ИИ пачками (ai.guess_categories) — так импорт на сотни строк
+    укладывается в лимит провайдера. Возвращает ({описание: (категория,
+    источник)}, был ли сбой ИИ)."""
+    result: dict[str, tuple[dict | None, str]] = {}
+    unknown = []
+    for desc in dict.fromkeys(d for d in descriptions if d):
+        category = await db.recall_category(uid, desc, type_)
+        if category is not None:
+            result[desc] = (category, "memory")
+        else:
+            result[desc] = (None, "")
+            unknown.append(desc)
+    failed = False
+    if unknown and ai.enabled():
+        guessed, failed = await ai.guess_categories(unknown, categories, force=force)
+        by_id = {c["id"]: c for c in categories}
+        for desc, cat_id in guessed.items():
+            result[desc] = (by_id[cat_id], "ai")
+    return result, failed

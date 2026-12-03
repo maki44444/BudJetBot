@@ -195,6 +195,7 @@ def build_app() -> Application:
     app.add_handler(CallbackQueryHandler(sorting.handle_skip, pattern=r"^srtskip:"))
     app.add_handler(CallbackQueryHandler(sorting.handle_new_category_request, pattern=r"^srtnew:"))
     app.add_handler(CallbackQueryHandler(sorting.handle_stop, pattern=r"^srtstop$"))
+    app.add_handler(CallbackQueryHandler(sorting.handle_ai_sort, pattern=r"^srtai$"))
 
     app.add_handler(MessageHandler(filters.Document.ALL & private, imports.handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & private, route_text))

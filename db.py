@@ -798,7 +798,8 @@ async def get_category_groups(telegram_id: int, limit: int = 100) -> list[dict]:
 
 
 async def assign_category_to_group(
-    telegram_id: int, description: str, type_: str, category_id: int
+    telegram_id: int, description: str, type_: str, category_id: int,
+    remember: bool = True,
 ) -> tuple[int, Decimal]:
     """Ставит категорию всем записям группы разом и снимает признак разбора.
     Возвращает сколько записей затронуто и на какую сумму.
@@ -806,7 +807,9 @@ async def assign_category_to_group(
     Выбор сразу уходит в память категорий: это ручное решение пользователя,
     самый ценный сигнал, и следующий импорт таких же описаний обойдётся без ИИ.
     Запись в память сделана здесь, а не в боте, чтобы её нельзя было забыть
-    в одном из мест вызова."""
+    в одном из мест вызова.
+    remember=False — только для догадок ИИ («🤖 Разложить ИИ» в /sort):
+    память — это решения человека, машинная ошибка в ней самоподкреплялась бы."""
     async with _pool.acquire() as conn:
         rows = await conn.fetch("""
             UPDATE transactions SET category_id = $4, needs_category = FALSE
@@ -814,7 +817,8 @@ async def assign_category_to_group(
               AND needs_category AND NOT is_transfer
             RETURNING amount
         """, telegram_id, description, type_, category_id)
-    await remember_category(telegram_id, description, category_id)
+    if remember:
+        await remember_category(telegram_id, description, category_id)
     return len(rows), sum((r["amount"] for r in rows), Decimal(0))
 
 

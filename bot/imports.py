@@ -112,13 +112,42 @@ async def _categorize(uid: int, row, cats: list[dict], guess_cache: dict) -> tup
     return category, not guessed and not row.is_transfer
 
 
+async def _prefetch_guesses(uid, new_rows, categories_cache, guess_cache) -> bool:
+    """Заранее угадывает категории для всех новых строк выписки — память,
+    потом ИИ пачками — и складывает в guess_cache, откуда их берёт _categorize.
+    Возвращает True, если ИИ хоть раз не ответил."""
+    ai_failed = False
+    by_type: dict[str, dict[str, str]] = {}
+    for row, _ in new_rows:
+        if row.type not in categories_cache:
+            categories_cache[row.type] = await db.get_categories(uid, row.type)
+        desc = (row.raw_description or "").strip()
+        if row.is_transfer or not desc:
+            continue
+        # ключ кэша — описание в нижнем регистре, как в _categorize
+        by_type.setdefault(row.type, {}).setdefault(desc.lower(), desc)
+    for type_, keys in by_type.items():
+        guesses, failed = await autocategorize.guess_many(
+            uid, list(keys.values()), type_, categories_cache[type_]
+        )
+        ai_failed = ai_failed or failed
+        for key, desc in keys.items():
+            guess_cache[(key, type_)] = guesses.get(desc, (None, ""))
+    return ai_failed
+
+
 async def _process_batch(message, context, uid, bank_code, bank_label, parsed, filename):
     batch_id = await db.create_import_batch(uid, bank_code, filename)
     categories_cache: dict[str, list[dict]] = {}
     guess_cache: dict[tuple[str, str], tuple[dict | None, str]] = {}
     imported = reconciled = duplicate = transfers = 0
     review_queue = []
+    new_rows = []
 
+    # Первый проход — без ИИ: отсеять повторы и сверить с ручными записями.
+    # Категории спрашиваются потом одним заходом на все новые строки, пачками:
+    # по запросу на строку импорт упирался в лимит провайдера (04.12.2026:
+    # 30 запросов в минуту, и 578 групп из выписки Ozon остались без категории).
     for seq, row in enumerate(parsed):
         import_hash = compute_import_hash(
             bank_code, row.occurred_at, row.amount, row.raw_description,
@@ -141,27 +170,30 @@ async def _process_batch(message, context, uid, bank_code, bank_label, parsed, f
                 "bank": bank_code, "batch_id": batch_id, "hash": import_hash,
             })
         else:
-            if row.type not in categories_cache:
-                categories_cache[row.type] = await db.get_categories(uid, row.type)
-            category, needs_category = await _categorize(
-                uid, row, categories_cache[row.type], guess_cache
-            )
-            tx_id = await db.add_imported_transaction(
-                uid, category["id"] if category else None, row.type, row.amount,
-                row.raw_description, row.occurred_at, bank_code, row.raw_description,
-                batch_id, import_hash, row.is_transfer, needs_category=needs_category,
-            )
-            if tx_id:
-                imported += 1
-                if row.is_transfer:
-                    transfers += 1
-                # Догадку ИИ в память НЕ пишем. Память — это решения человека;
-                # запись туда машинных догадок давала самоподкрепление: одна
-                # ошибка закреплялась, копила uses и начинала перетягивать
-                # на себя всё похожее (так каршеринг и самокаты уехали
-                # в «Продукты» на 51 и 14 записей).
-            else:
-                duplicate += 1
+            new_rows.append((row, import_hash))
+
+    ai_failed = await _prefetch_guesses(uid, new_rows, categories_cache, guess_cache)
+
+    for row, import_hash in new_rows:
+        category, needs_category = await _categorize(
+            uid, row, categories_cache[row.type], guess_cache
+        )
+        tx_id = await db.add_imported_transaction(
+            uid, category["id"] if category else None, row.type, row.amount,
+            row.raw_description, row.occurred_at, bank_code, row.raw_description,
+            batch_id, import_hash, row.is_transfer, needs_category=needs_category,
+        )
+        if tx_id:
+            imported += 1
+            if row.is_transfer:
+                transfers += 1
+            # Догадку ИИ в память НЕ пишем. Память — это решения человека;
+            # запись туда машинных догадок давала самоподкрепление: одна
+            # ошибка закреплялась, копила uses и начинала перетягивать
+            # на себя всё похожее (так каршеринг и самокаты уехали
+            # в «Продукты» на 51 и 14 записей).
+        else:
+            duplicate += 1
 
     await db.finalize_import_batch(
         batch_id, len(parsed), imported, reconciled, duplicate, len(review_queue)
@@ -181,7 +213,7 @@ async def _process_batch(message, context, uid, bank_code, bank_label, parsed, f
     groups = await db.count_category_groups(uid)
     if groups:
         lines.append(f"\n🗂 Без категории: {groups} групп — разобрать: /sort")
-    if ai.enabled() and ai.last_error:
+    if ai.enabled() and (ai_failed or ai.last_error):
         # иначе непонятно, почему «Без категории» вдруг сотни записей
         lines.append("⚠️ ИИ не ответил — категории угаданы только по памяти.")
         if uid == access.ADMIN_ID:

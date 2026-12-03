@@ -16,6 +16,7 @@ OpenRouter, который сам выбирает из живых беспла�
 его в /review, при вводе трат и в итогах импорта. При старте check_models()
 сверяет AI_MODEL со списком моделей провайдера.
 """
+import asyncio
 import logging
 import os
 import re
@@ -40,6 +41,20 @@ last_error: str | None = None
 """Почему ИИ не ответил в последний раз; None — последний запрос прошёл."""
 _down_until = 0.0
 
+# Ответ 429 «упёрлись в лимит запросов в минуту» — не поломка, а просьба
+# подождать. Пакетные вызовы (импорт, разбор группами) ждут и повторяют,
+# сколько позволит их wait_on_limit; быстрый ввод не ждёт — человеку
+# важнее мгновенный ответ, а категорию можно выбрать кнопкой.
+# Так было 04.12.2026: импорт Ozon слал по запросу на строку, провайдер
+# с лимитом 30 RPM отказал на 31-м, и 578 групп остались без категории.
+RATE_LIMIT_WAIT_DEFAULT = 20.0
+RATE_LIMIT_WAIT_MAX = 60.0
+
+# Сколько описаний отдаём модели за один запрос в guess_categories.
+# 40 — компромисс: запросов в десятки раз меньше, а ответ (строка «номер: id»
+# на описание) ещё не упирается в max_tokens и не путает нумерацию.
+BATCH_SIZE = 40
+
 # Рассуждающие модели иногда пишут ход мысли прямо в ответ
 _THINK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 
@@ -57,19 +72,60 @@ def _error_text(resp: httpx.Response) -> str:
     return f"HTTP {resp.status_code}: {str(message).strip()[:200]}"
 
 
+def _retry_after(resp: httpx.Response) -> float:
+    """Сколько секунд просит подождать провайдер (заголовок retry-after)."""
+    try:
+        seconds = float(resp.headers.get("retry-after", ""))
+    except ValueError:
+        return RATE_LIMIT_WAIT_DEFAULT
+    return min(max(seconds, 1.0), RATE_LIMIT_WAIT_MAX)
+
+
 async def _chat(
     messages: list[dict], max_tokens: int = 400, timeout: float = 20.0, force: bool = False,
+    wait_on_limit: float = 0.0,
 ) -> str | None:
     """Запрос к моделям из AI_MODEL по очереди. None — ни одна не ответила;
     причина в last_error, вызывающий код делает fallback.
-    force=True — спросить даже во время паузы после сбоя (явная просьба человека)."""
+    force=True — спросить даже во время паузы после сбоя (явная просьба человека).
+    wait_on_limit — сколько секунд в сумме можно ждать, если все модели
+    ответили 429 (лимит запросов в минуту), и потом повторить запрос."""
     global last_error, _down_until
     if not AI_API_KEY:
         return None
     if not force and time.monotonic() < _down_until:
         return None
 
+    while True:
+        content, errors, wait = await _try_models(messages, max_tokens, timeout)
+        if content is not None:
+            if last_error:
+                logger.info("ИИ снова отвечает")
+            last_error, _down_until = None, 0.0
+            return content
+        # повторяем только когда упёрлись в лимит ВСЕ модели — иначе это
+        # настоящая поломка, и ждать её бессмысленно
+        if wait is None or wait > wait_on_limit:
+            break
+        logger.warning("ИИ: лимит запросов, жду %.0f с и повторяю", wait)
+        await asyncio.sleep(wait)
+        wait_on_limit -= wait
+
+    last_error = "; ".join(errors)
+    _down_until = time.monotonic() + COOLDOWN_SECONDS
+    logger.error("ИИ не ответил ни одной моделью: %s", last_error)
+    return None
+
+
+async def _try_models(
+    messages: list[dict], max_tokens: int, timeout: float,
+) -> tuple[str | None, list[str], float | None]:
+    """Один проход по моделям. Возвращает (ответ, ошибки, пауза):
+    пауза не None, только если каждая модель ответила 429 — тогда это
+    сколько секунд просит подождать провайдер."""
     errors = []
+    waits: list[float] = []
+    all_limited = True
     async with httpx.AsyncClient(timeout=timeout) as client:
         for model in AI_MODELS:
             try:
@@ -89,10 +145,16 @@ async def _chat(
             except httpx.HTTPError as e:
                 # у таймаута str(e) пустой — имя класса понятнее
                 errors.append(f"{model}: {type(e).__name__} {e}".strip())
+                all_limited = False
                 continue
             if resp.status_code != 200:
                 errors.append(f"{model}: {_error_text(resp)}")
+                if resp.status_code == 429:
+                    waits.append(_retry_after(resp))
+                else:
+                    all_limited = False
                 continue
+            all_limited = False
             try:
                 choice = resp.json()["choices"][0]
                 content = _THINK_RE.sub("", choice["message"].get("content") or "").strip()
@@ -102,15 +164,8 @@ async def _chat(
             if not content:
                 errors.append(f"{model}: пустой ответ (finish_reason={choice.get('finish_reason')})")
                 continue
-            if last_error:
-                logger.info("ИИ снова отвечает (модель %s)", model)
-            last_error, _down_until = None, 0.0
-            return content
-
-    last_error = "; ".join(errors)
-    _down_until = time.monotonic() + COOLDOWN_SECONDS
-    logger.error("ИИ не ответил ни одной моделью: %s", last_error)
-    return None
+            return content, errors, None
+    return None, errors, (min(waits) if all_limited and waits else None)
 
 
 async def check_models() -> str | None:
@@ -181,6 +236,58 @@ async def guess_category(description: str, categories: list[dict]) -> int | None
         return None
     cat_id = int(match.group())
     return cat_id if any(c["id"] == cat_id for c in categories) else None
+
+
+_LINE_RE = re.compile(r"(\d+)\s*[:=\-—–.)]\s*(\d+)")
+
+
+async def guess_categories(
+    descriptions: list[str], categories: list[dict], wait_on_limit: float = 90.0,
+    force: bool = False,
+) -> tuple[dict[str, int], bool]:
+    """Категории сразу для многих описаний — пачками по BATCH_SIZE.
+
+    Нужна импорту и разбору группами: по запросу на описание сотни строк
+    выписки упираются в лимит провайдера (у бесплатных тарифов 20–30
+    запросов в минуту). Возвращает ({описание: id категории}, был ли сбой):
+    описание без уверенного ответа в словарь не попадает.
+    force=True — явная просьба человека (кнопка в /sort): первая пачка
+    спрашивается даже во время паузы после сбоя. Остальные — нет, иначе
+    при лежащем провайдере каждая пачка ждала бы свой таймаут."""
+    result: dict[str, int] = {}
+    failed = False
+    valid = {c["id"] for c in categories}
+    listing = "\n".join(f"{c['id']} — {c['name']}" for c in categories)
+    for start in range(0, len(descriptions), BATCH_SIZE):
+        chunk = descriptions[start:start + BATCH_SIZE]
+        numbered = "\n".join(f"{i}. {d}" for i, d in enumerate(chunk, 1))
+        answer = await _chat(
+            [
+                {"role": "system", "content": (
+                    "Ты определяешь категории личных трат или доходов по описаниям "
+                    "операций из банковской выписки. На каждое описание ответь одной "
+                    "строкой вида «номер: id», где id — категория из списка. "
+                    "Если уверенно определить нельзя, ставь 0. Ничего кроме этих строк."
+                )},
+                {"role": "user", "content": f"Категории:\n{listing}\n\nОписания:\n{numbered}"},
+            ],
+            # ~10 токенов на строку ответа плюс запас на ход мысли
+            max_tokens=600 + 15 * len(chunk),
+            timeout=90.0,
+            wait_on_limit=wait_on_limit,
+            force=force and start == 0,
+        )
+        if answer is None:
+            failed = True
+            continue
+        for line in answer.splitlines():
+            m = _LINE_RE.search(line)
+            if not m:
+                continue
+            idx, cat_id = int(m.group(1)), int(m.group(2))
+            if 1 <= idx <= len(chunk) and cat_id in valid:
+                result.setdefault(chunk[idx - 1], cat_id)
+    return result, failed
 
 
 async def monthly_review(period_label: str, data: str) -> str | None:

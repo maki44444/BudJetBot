@@ -10,12 +10,14 @@
 Группы идут по убыванию суммы: сначала то, что реально влияет на статистику.
 """
 import logging
+from decimal import Decimal
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
+import ai
 import db
-from . import access, categories, common, keyboards
+from . import access, autocategorize, categories, common, keyboards
 
 logger = logging.getLogger(__name__)
 
@@ -65,11 +67,19 @@ async def cmd_sort(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=keyboards.main_keyboard(),
         )
         return
-    await update.message.reply_text(
+    text = (
         f"Разбор категорий: {left} групп.\n"
         "Отвечаю за всю группу сразу — один выбор закрывает все её записи "
         "и запоминается для будущих импортов."
     )
+    markup = None
+    if ai.enabled():
+        text += ("\n\n🤖 Можно сначала отдать все группы ИИ — он разложит, что "
+                 "узнает, а остальное останется здесь.")
+        markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton("🤖 Разложить ИИ", callback_data="srtai")
+        ]])
+    await update.message.reply_text(text, reply_markup=markup)
     await _show_next(update.message, context, uid)
 
 
@@ -195,3 +205,90 @@ async def handle_new_category_text(update: Update, context: ContextTypes.DEFAULT
         f"на {common.fmt_amount(total)}₽"
     )
     await _show_next(update.message, context, uid)
+
+
+# Сколько групп за раз отдаём ИИ в «🤖 Разложить ИИ». С запасом: после
+# импорта Ozon их было 578, а лишние запросы всё равно режет пачкование.
+AI_SORT_LIMIT = 2000
+_FALLBACK = {"expense": "Другое", "income": "Прочий доход"}
+
+
+async def handle_ai_sort(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопка «🤖 Разложить ИИ»: все неразобранные группы — в ИИ пачками.
+
+    Работа идёт фоновой задачей: сотни групп — это до пары минут с паузами
+    на лимит провайдера, а бот обрабатывает обновления по очереди и всё это
+    время молчал бы на любые другие сообщения."""
+    query = update.callback_query
+    if context.user_data.get("sort_ai_running"):
+        await query.answer("Уже раскладываю — подожди сообщения с итогом", show_alert=True)
+        return
+    await query.answer()
+    context.user_data["sort_ai_running"] = True
+    # текущая группа могла уехать к ИИ — кнопки под ней больше не действуют
+    context.user_data.pop("sort_group", None)
+    await query.edit_message_reply_markup(reply_markup=None)
+    status = await query.message.reply_text("🤖 Раскладываю группы через ИИ, это может занять пару минут…")
+    uid = update.effective_user.id
+    context.application.create_task(_ai_sort(status, context, uid))
+
+
+async def _ai_sort(status, context: ContextTypes.DEFAULT_TYPE, uid: int):
+    try:
+        text = await ai_sort_groups(uid)
+    except Exception:
+        logger.exception("Разбор групп через ИИ упал для %s", uid)
+        text = "Не получилось разложить через ИИ — что-то пошло не так. Разобрать вручную: /sort"
+    finally:
+        context.user_data.pop("sort_ai_running", None)
+    await status.reply_text(text, reply_markup=keyboards.main_keyboard())
+
+
+async def ai_sort_groups(uid: int) -> str:
+    """Отдаёт ИИ все неразобранные группы и применяет уверенные ответы.
+    Возвращает текст итога для человека.
+
+    Догадки ИИ в память категорий НЕ пишутся (remember=False) — так же, как
+    при импорте. «Другое» от ИИ — не ответ: такие группы остаются в разборе."""
+    groups = await db.get_category_groups(uid, limit=AI_SORT_LIMIT)
+    by_type: dict[str, list[str]] = {}
+    for g in groups:
+        by_type.setdefault(g["type"], []).append(g["description"])
+
+    sorted_groups = records = 0
+    total = Decimal(0)
+    failed = False
+    for type_, descriptions in by_type.items():
+        cats = await db.get_categories(uid, type_)
+        guesses, type_failed = await autocategorize.guess_many(
+            uid, descriptions, type_, cats, force=True,
+        )
+        failed = failed or type_failed
+        for desc in descriptions:
+            category, source = guesses.get(desc, (None, ""))
+            if not category or (source == "ai" and category["name"] == _FALLBACK[type_]):
+                continue
+            # память тоже могла узнать описание (выбор уже сделан где-то
+            # раньше) — это решение человека, его можно применять как есть
+            count, amount = await db.assign_category_to_group(
+                uid, desc, type_, category["id"], remember=False,
+            )
+            if count:
+                sorted_groups += 1
+                records += count
+                total += amount
+
+    left = await db.count_category_groups(uid)
+    lines = [f"🤖 Разложено групп: {sorted_groups} "
+             f"({records} записей на {common.fmt_amount(total)}₽)."]
+    if failed:
+        lines.append("⚠️ ИИ ответил не на всё — часть групп пропущена.")
+        if uid == access.ADMIN_ID and ai.last_error:
+            lines.append(f"Причина: {ai.last_error[:300]}")
+    if left:
+        lines.append(f"Осталось разобрать вручную: {left} — /sort")
+    else:
+        lines.append("🎉 Разбирать больше нечего.")
+    lines.append("Если ИИ ошибся — поправь категорию в истории на сайте, "
+                 "там же можно исправить сразу все такие записи.")
+    return "\n".join(lines)

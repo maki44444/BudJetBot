@@ -45,7 +45,7 @@ import smartlimits  # noqa: E402
 import bot  # noqa: E402
 from bot import (  # noqa: E402
     access, ai_review, common, goals, imports as bimports, limit_alerts, limits,
-    reminders, transactions,
+    reminders, sorting, transactions,
 )
 from parsers.base import ParsedTransaction  # noqa: E402
 import main  # noqa: E402,F401  — импорт точки входа тоже должен проходить
@@ -622,12 +622,138 @@ async def import_summary_mentions_ai_failure():
 
     async def failing_guess(*a, **k):
         ai.last_error = "HTTP 404: No endpoints found"
-        return None
-    patch(ai, "guess_category", failing_guess)
+        return {}, True
+    patch(ai, "guess_categories", failing_guess)
     msg = FakeMessage()
     await bimports._process_batch(msg, make_context(), ADMIN, "sber", "Сбербанк", [make_row()], "f.pdf")
     text = msg.replies[0][0]
     assert "ИИ не ответил" in text and "Причина: HTTP 404" in text and "/sort" in text, text
+
+def rate_limited(retry_after="0"):
+    return httpx.Response(429, headers={"retry-after": retry_after},
+                          json={"error": {"message": "Rate limit reached: Limit 30, Used 30"}})
+
+
+@test
+async def ai_429_waits_only_for_batches():
+    """04.12.2026: лимит 30 RPM — пакетный запрос ждёт и повторяет,
+    быстрый ввод не ждёт вовсе."""
+    slept = []
+
+    async def fake_sleep(sec):
+        slept.append(sec)
+    patch(ai.asyncio, "sleep", fake_sleep)
+    state = {"n": 0}
+
+    def handler(request):
+        state["n"] += 1
+        return rate_limited() if state["n"] <= 2 else chat_ok("1: 2")   # обе модели 429, потом ок
+    mock_http(handler)
+    got, failed = await ai.guess_categories(["Яндекс Go"], CATS)
+    assert got == {"Яндекс Go": 2} and not failed and slept, (got, failed, slept)
+    assert ai.last_error is None
+
+    state["n"] = 0
+    slept.clear()
+    assert await ai.guess_category("кофе", CATS) is None      # быстрый ввод — без ожидания
+    assert not slept and "HTTP 429" in ai.last_error, ai.last_error
+
+
+@test
+async def ai_404_is_not_retried():
+    slept = []
+
+    async def fake_sleep(sec):
+        slept.append(sec)
+    patch(ai.asyncio, "sleep", fake_sleep)
+    counter = mock_http(lambda r: not_found("x"))
+    got, failed = await ai.guess_categories(["a"], CATS)
+    assert got == {} and failed and not slept and counter["n"] == len(ai.AI_MODELS)
+
+
+@test
+async def ai_batches_descriptions():
+    asked = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        lines = body["messages"][1]["content"].split("Описания:\n")[1].splitlines()
+        asked.append(len(lines))
+        # каждому описанию — «Продукты», кроме тех, где модель не уверена (0),
+        # и мусорной строки, которая не должна ничего сломать
+        answer = "\n".join(f"{i}: {0 if i == 2 else 1}" for i in range(1, len(lines) + 1))
+        return chat_ok("Вот ответ:\n" + answer + "\n99: 1\n3: 777")
+    counter = mock_http(handler)
+    descs = [f"shop {i}" for i in range(85)]
+    got, failed = await ai.guess_categories(descs, CATS)
+    assert counter["n"] == 3 and asked == [40, 40, 5], asked
+    assert not failed and len(got) == 82 and "shop 1" not in got and got["shop 0"] == 1, got
+
+
+@test
+async def import_asks_ai_in_batches():
+    patch(db, "create_import_batch", Calls(9))
+    patch(db, "import_hash_exists", Calls(False))
+    patch(db, "find_reconcile_candidates", Calls([]))
+    patch(db, "get_categories", Calls(CATS))
+    patch(db, "recall_category", Calls(lambda uid, d, t: cat_by_id(1) if d == "MEM" else None))
+    patch(db, "find_category_by_name", Calls(cat_by_id(12)))
+    add = Calls(1)
+    patch(db, "add_imported_transaction", add)
+    patch(db, "finalize_import_batch", Calls())
+    patch(db, "count_category_groups", Calls(0))
+    patch(ai, "enabled", lambda: True)
+    single = Calls(None)
+    patch(ai, "guess_category", single)
+    batch = Calls(lambda descs, cats, **k: ({d: 2 for d in descs if d.startswith("TAXI")}, False))
+    patch(ai, "guess_categories", batch)
+    rows = ([make_row(f"TAXI {i}") for i in range(30)] + [make_row("taxi 0"), make_row("MEM"),
+            make_row("???"), make_row("перевод", transfer=True)])
+    msg = FakeMessage()
+    await bimports._process_batch(msg, make_context(), ADMIN, "ozon", "Ozon Банк", rows, "f.pdf")
+    assert len(batch.args) == 1 and not single.args, (batch.args, single.args)
+    asked = batch.args[0][0][0]
+    assert "MEM" not in asked and "перевод" not in asked and len(asked) == 31, asked   # «taxi 0» = «TAXI 0»
+    by_desc = {a[0][4]: (a[0][1], a[1]["needs_category"]) for a in add.args}
+    assert by_desc["TAXI 5"] == (2, False) and by_desc["taxi 0"] == (2, False)
+    assert by_desc["MEM"] == (1, False) and by_desc["???"] == (12, True), by_desc
+    assert "ИИ не ответил" not in msg.replies[0][0]
+
+
+@test
+async def sort_ai_assigns_without_memory():
+    groups = [
+        {"description": "TAXI", "type": "expense"},
+        {"description": "STRANGE", "type": "expense"},
+        {"description": "UNKNOWN", "type": "expense"},
+    ]
+    patch(db, "get_category_groups", Calls(groups))
+    patch(db, "get_categories", Calls(CATS))
+    patch(db, "recall_category", Calls(None))
+    patch(ai, "enabled", lambda: True)
+    patch(ai, "guess_categories", Calls(({"TAXI": 2, "STRANGE": 12}, False)))
+    assign = Calls((3, Decimal("150")))
+    patch(db, "assign_category_to_group", assign)
+    patch(db, "count_category_groups", Calls(2))
+    text = await sorting.ai_sort_groups(ADMIN)
+    assert len(assign.args) == 1, assign.args                       # «Другое» от ИИ не применяем
+    a, k = assign.args[0]
+    assert a[1:4] == ("TAXI", "expense", 2) and k["remember"] is False, assign.args
+    assert "Разложено групп: 1" in text and "/sort" in text, text
+
+
+@test
+async def sort_ai_button_runs_in_background():
+    started = []
+    ctx = make_context()
+    ctx.application = types.SimpleNamespace(create_task=lambda coro: started.append(coro) or coro.close())
+    ctx.user_data["sort_group"] = {"description": "X", "type": "expense", "token": 1}
+    upd = make_update(data="srtai")
+    await sorting.handle_ai_sort(upd, ctx)
+    assert started and "sort_group" not in ctx.user_data and ctx.user_data["sort_ai_running"]
+    upd2 = make_update(data="srtai")
+    await sorting.handle_ai_sort(upd2, ctx)                          # повторное нажатие
+    assert len(started) == 1 and upd2.callback_query.answers[0][1].get("show_alert")
 
 # ── ИИ-разбор ─────────────────────────────────────────────────────────────────
 
