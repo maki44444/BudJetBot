@@ -140,7 +140,7 @@ async def _process_batch(message, context, uid, bank_code, bank_label, parsed, f
     batch_id = await db.create_import_batch(uid, bank_code, filename)
     categories_cache: dict[str, list[dict]] = {}
     guess_cache: dict[tuple[str, str], tuple[dict | None, str]] = {}
-    imported = reconciled = duplicate = transfers = 0
+    imported = reconciled = duplicate = transfers = ai_placed = 0
     review_queue = []
     new_rows = []
 
@@ -187,6 +187,10 @@ async def _process_batch(message, context, uid, bank_code, bank_label, parsed, f
             imported += 1
             if row.is_transfer:
                 transfers += 1
+            elif not needs_category:
+                key = ((row.raw_description or "").strip().lower(), row.type)
+                if guess_cache.get(key, (None, ""))[1] == "ai":
+                    ai_placed += 1
             # Догадку ИИ в память НЕ пишем. Память — это решения человека;
             # запись туда машинных догадок давала самоподкрепление: одна
             # ошибка закреплялась, копила uses и начинала перетягивать
@@ -210,6 +214,11 @@ async def _process_batch(message, context, uid, bank_code, bank_label, parsed, f
         lines.append(f"♻️ Уже было импортировано раньше: {duplicate}")
     if review_queue:
         lines.append(f"❓ Похоже на дубли, нужно уточнить: {len(review_queue)}")
+    if ai_placed:
+        # ИИ теперь ставит самую вероятную категорию, а не только уверенную —
+        # человек должен знать, что часть решений машинная и где их поправить
+        lines.append(f"🤖 ИИ сам разложил по категориям: {ai_placed} — "
+                     "если где-то ошибся, поправь в истории на сайте")
     groups = await db.count_category_groups(uid)
     if groups:
         lines.append(f"\n🗂 Без категории: {groups} групп — разобрать: /sort")
