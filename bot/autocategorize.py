@@ -33,7 +33,7 @@ async def guess(uid: int, description: str | None, type_: str, categories: list[
 
 async def guess_many(
     uid: int, descriptions: list[str], type_: str, categories: list[dict],
-    force: bool = False,
+    force: bool = False, on_progress=None,
 ) -> tuple[dict[str, tuple[dict | None, str]], bool]:
     """То же, что guess_with_source, но для многих описаний сразу.
 
@@ -52,7 +52,9 @@ async def guess_many(
             unknown.append(desc)
     failed = False
     if unknown and ai.enabled():
-        guessed, failed = await ai.guess_categories(unknown, categories, force=force)
+        guessed, failed = await ai.guess_categories(
+            unknown, categories, force=force, on_progress=on_progress,
+        )
         by_id = {c["id"]: c for c in categories}
         for desc, cat_id in guessed.items():
             result[desc] = (by_id[cat_id], "ai")

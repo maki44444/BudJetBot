@@ -691,6 +691,30 @@ async def ai_batches_descriptions():
 
 
 @test
+async def ai_batches_run_in_parallel_with_progress():
+    """05.12.2026: пачки шли по одной, и разбор ~600 групп тянулся минутами."""
+    state = {"now": 0, "peak": 0}
+
+    async def fake_chat(messages, **k):
+        state["now"] += 1
+        state["peak"] = max(state["peak"], state["now"])
+        await asyncio.sleep(0.01)
+        state["now"] -= 1
+        lines = messages[1]["content"].split("Описания:\n")[1].splitlines()
+        return "\n".join(f"{i}: 1" for i in range(1, len(lines) + 1))
+    patch(ai, "_chat", fake_chat)
+    progress = []
+
+    async def on_progress(done, total):
+        progress.append((done, total))
+    descs = [f"shop {i}" for i in range(10 * ai.BATCH_SIZE)]
+    got, failed = await ai.guess_categories(descs, CATS, on_progress=on_progress)
+    assert len(got) == len(descs) and not failed
+    assert 1 < state["peak"] <= ai.PARALLEL_BATCHES, state
+    assert progress[-1] == (10, 10) and len(progress) == 10, progress
+
+
+@test
 async def import_asks_ai_in_batches():
     patch(db, "create_import_batch", Calls(9))
     patch(db, "import_hash_exists", Calls(False))

@@ -54,6 +54,10 @@ RATE_LIMIT_WAIT_MAX = 60.0
 # 40 — компромисс: запросов в десятки раз меньше, а ответ (строка «номер: id»
 # на описание) ещё не упирается в max_tokens и не путает нумерацию.
 BATCH_SIZE = 40
+# Сколько пачек спрашиваем одновременно. 4 — заметно быстрее, чем по одной,
+# и далеко от лимита бесплатных тарифов (20–30 запросов в минуту): ответ на
+# пачку и так идёт десятки секунд. 429 всё равно обрабатывает _chat.
+PARALLEL_BATCHES = 4
 
 # Рассуждающие модели иногда пишут ход мысли прямо в ответ
 _THINK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
@@ -243,7 +247,7 @@ _LINE_RE = re.compile(r"(\d+)\s*[:=\-—–.)]\s*(\d+)")
 
 async def guess_categories(
     descriptions: list[str], categories: list[dict], wait_on_limit: float = 90.0,
-    force: bool = False,
+    force: bool = False, on_progress=None,
 ) -> tuple[dict[str, int], bool]:
     """Категории сразу для многих описаний — пачками по BATCH_SIZE.
 
@@ -256,47 +260,64 @@ async def guess_categories(
     (05.12.2026): с «0 при сомнении» после импорта в /sort оставались сотни
     групп, и перебирать их руками было хуже, чем поправить редкую ошибку
     в истории на сайте. «Не знаю» — только для описаний без зацепок.
-    force=True — явная просьба человека (кнопка в /sort): первая пачка
-    спрашивается даже во время паузы после сбоя. Остальные — нет, иначе
-    при лежащем провайдере каждая пачка ждала бы свой таймаут."""
+
+    Пачки идут параллельно, до PARALLEL_BATCHES одновременно (05.12.2026):
+    по очереди каждая ждала ответа рассуждающей модели до полутора минут,
+    и разбор ~600 групп растягивался на десяток минут.
+    on_progress(готово, всего) — асинхронный колбэк после каждой пачки.
+    force=True — явная просьба человека (кнопка в /sort): первая волна пачек
+    спрашивается даже во время паузы после сбоя."""
     result: dict[str, int] = {}
-    failed = False
     valid = {c["id"] for c in categories}
     listing = "\n".join(f"{c['id']} — {c['name']}" for c in categories)
-    for start in range(0, len(descriptions), BATCH_SIZE):
-        chunk = descriptions[start:start + BATCH_SIZE]
+    chunks = [descriptions[i:i + BATCH_SIZE] for i in range(0, len(descriptions), BATCH_SIZE)]
+    semaphore = asyncio.Semaphore(PARALLEL_BATCHES)
+    failed = False
+    done = 0
+
+    async def one(index: int, chunk: list[str]):
+        nonlocal failed, done
         numbered = "\n".join(f"{i}. {d}" for i, d in enumerate(chunk, 1))
-        answer = await _chat(
-            [
-                {"role": "system", "content": (
-                    "Ты определяешь категории личных трат или доходов по описаниям "
-                    "операций из банковской выписки. На каждое описание ответь одной "
-                    "строкой вида «номер: id», где id — категория из списка. "
-                    "Выбирай самую вероятную категорию, даже если не уверен полностью: "
-                    "по названию магазина, сервиса или типу операции почти всегда "
-                    "можно догадаться (каршеринг и такси — транспорт, маркетплейсы — "
-                    "покупки и т.п.). Ставь 0 только когда по описанию понять "
-                    "невозможно в принципе — например, перевод человеку, где есть "
-                    "лишь имя. Ничего кроме этих строк."
-                )},
-                {"role": "user", "content": f"Категории:\n{listing}\n\nОписания:\n{numbered}"},
-            ],
-            # ~10 токенов на строку ответа плюс запас на ход мысли
-            max_tokens=600 + 15 * len(chunk),
-            timeout=90.0,
-            wait_on_limit=wait_on_limit,
-            force=force and start == 0,
-        )
+        async with semaphore:
+            answer = await _chat(
+                [
+                    {"role": "system", "content": (
+                        "Ты определяешь категории личных трат или доходов по описаниям "
+                        "операций из банковской выписки. На каждое описание ответь одной "
+                        "строкой вида «номер: id», где id — категория из списка. "
+                        "Выбирай самую вероятную категорию, даже если не уверен полностью: "
+                        "по названию магазина, сервиса или типу операции почти всегда "
+                        "можно догадаться (каршеринг и такси — транспорт, маркетплейсы — "
+                        "покупки и т.п.). Ставь 0 только когда по описанию понять "
+                        "невозможно в принципе — например, перевод человеку, где есть "
+                        "лишь имя. Ничего кроме этих строк."
+                    )},
+                    {"role": "user", "content": f"Категории:\n{listing}\n\nОписания:\n{numbered}"},
+                ],
+                # ~10 токенов на строку ответа плюс запас на ход мысли
+                max_tokens=600 + 15 * len(chunk),
+                timeout=90.0,
+                wait_on_limit=wait_on_limit,
+                force=force and index < PARALLEL_BATCHES,
+            )
         if answer is None:
             failed = True
-            continue
-        for line in answer.splitlines():
-            m = _LINE_RE.search(line)
-            if not m:
-                continue
-            idx, cat_id = int(m.group(1)), int(m.group(2))
-            if 1 <= idx <= len(chunk) and cat_id in valid:
-                result.setdefault(chunk[idx - 1], cat_id)
+        else:
+            for line in answer.splitlines():
+                m = _LINE_RE.search(line)
+                if not m:
+                    continue
+                idx, cat_id = int(m.group(1)), int(m.group(2))
+                if 1 <= idx <= len(chunk) and cat_id in valid:
+                    result.setdefault(chunk[idx - 1], cat_id)
+        done += 1
+        if on_progress:
+            try:
+                await on_progress(done, len(chunks))
+            except Exception:
+                logger.warning("Не удалось показать прогресс разбора", exc_info=True)
+
+    await asyncio.gather(*(one(i, c) for i, c in enumerate(chunks)))
     return result, failed
 
 

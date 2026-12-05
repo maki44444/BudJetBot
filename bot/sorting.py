@@ -235,7 +235,7 @@ async def handle_ai_sort(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _ai_sort(status, context: ContextTypes.DEFAULT_TYPE, uid: int):
     try:
-        text = await ai_sort_groups(uid)
+        text = await ai_sort_groups(uid, status)
     except Exception:
         logger.exception("Разбор групп через ИИ упал для %s", uid)
         text = "Не получилось разложить через ИИ — что-то пошло не так. Разобрать вручную: /sort"
@@ -244,7 +244,7 @@ async def _ai_sort(status, context: ContextTypes.DEFAULT_TYPE, uid: int):
     await status.reply_text(text, reply_markup=keyboards.main_keyboard())
 
 
-async def ai_sort_groups(uid: int) -> str:
+async def ai_sort_groups(uid: int, status=None) -> str:
     """Отдаёт ИИ все неразобранные группы и применяет уверенные ответы.
     Возвращает текст итога для человека.
 
@@ -255,13 +255,26 @@ async def ai_sort_groups(uid: int) -> str:
     for g in groups:
         by_type.setdefault(g["type"], []).append(g["description"])
 
+    total_groups = len(groups)
+    shown = {"text": None}
+
+    async def progress(done: int, total: int):
+        # без прогресса минутный разбор выглядел как зависший бот
+        if status is None:
+            return
+        text = (f"🤖 Раскладываю {total_groups} групп через ИИ… "
+                f"готово пачек: {done} из {total}")
+        if text != shown["text"]:
+            shown["text"] = text
+            await status.edit_text(text)
+
     sorted_groups = records = 0
     total = Decimal(0)
     failed = False
     for type_, descriptions in by_type.items():
         cats = await db.get_categories(uid, type_)
         guesses, type_failed = await autocategorize.guess_many(
-            uid, descriptions, type_, cats, force=True,
+            uid, descriptions, type_, cats, force=True, on_progress=progress,
         )
         failed = failed or type_failed
         for desc in descriptions:
